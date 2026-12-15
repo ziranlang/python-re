@@ -1,4 +1,5 @@
-#include "py_common.h"
+#include "../python/py_common.h"
+#include "../text/regex.h"
 #include <zx.h>
 
 #define RE_IGNORECASE 2
@@ -6,761 +7,67 @@
 #define RE_DOTALL 16
 #define RE_VERBOSE 64
 #define RE_ASCII 256
-#define RE_MAX_GROUPS 32
-#define RE_MAX_NODES 2048
-#define RE_MAX_STEPS 200000
 
-typedef enum {
-  NODE_EMPTY = 0,
-  NODE_LITERAL,
-  NODE_ANY,
-  NODE_CLASS,
-  NODE_ANCHOR_BOL,
-  NODE_ANCHOR_EOL,
-  NODE_ANCHOR_BOS,
-  NODE_ANCHOR_EOS,
-  NODE_WORD_BOUNDARY,
-  NODE_NON_WORD_BOUNDARY,
-  NODE_GROUP_START,
-  NODE_GROUP_END,
-  NODE_BACKREF,
-  NODE_SPLIT,
-  NODE_JMP,
-  NODE_MATCH
-} ReOp;
-
-typedef struct {
-  uint32_t bitmap[8];
-  int negated;
-} ReClass;
-
-typedef struct {
-  ReOp op;
-  int ch;
-  int cls_index;
-  int group;
-  int out;
-  int out1;
-} ReNode;
-
-typedef struct {
-  ReNode nodes[RE_MAX_NODES];
-  int node_count;
-  ReClass classes[128];
-  int class_count;
-  int group_count;
-  char *group_names[RE_MAX_GROUPS];
-  int flags;
-  char *pattern;
-  size_t pat_len;
-} ReProg;
-
-typedef struct {
-  int start[RE_MAX_GROUPS];
-  int end[RE_MAX_GROUPS];
-  int steps, last;
-} ReState;
-
-static int ascii_lower(int c) {
-  return (c >= 'A' && c <= 'Z') ? c + 32 : c;
-}
-
-static int is_word_char(int c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-         c == '_';
-}
-
-static int is_space_char(int c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
-
-static int is_digit_char(int c) {
-  return c >= '0' && c <= '9';
-}
-
-static void cls_set(ReClass *c, int byte) {
-  if (byte >= 0 && byte < 256) {
-    c->bitmap[byte >> 5] |= (1u << (byte & 31));
-  }
-}
-
-static int cls_test(const ReClass *c, int byte, int icase) {
-  if (byte < 0 || byte >= 256) {
-    return 0;
-  }
-  int hit = (int)((c->bitmap[byte >> 5] >> (byte & 31)) & 1u);
-  if (!hit && icase) {
-    int lo = ascii_lower(byte);
-    int hi = (byte >= 'a' && byte <= 'z') ? byte - 32 : byte;
-    hit = (int)(((c->bitmap[lo >> 5] >> (lo & 31)) & 1u) ||
-                ((c->bitmap[hi >> 5] >> (hi & 31)) & 1u));
-  }
-  return c->negated ? !hit : hit;
-}
-
-static void cls_add_escape(ReClass *c, int code) {
-  for (int b = 0; b < 256; b++) {
-    int match = 0;
-    if (code == 'd') {
-      match = is_digit_char(b);
-    } else if (code == 'D') {
-      match = !is_digit_char(b);
-    } else if (code == 'w') {
-      match = is_word_char(b);
-    } else if (code == 'W') {
-      match = !is_word_char(b);
-    } else if (code == 's') {
-      match = is_space_char(b);
-    } else if (code == 'S') {
-      match = !is_space_char(b);
-    }
-    if (match) {
-      cls_set(c, b);
-    }
-  }
-}
-
-static int emit_node(ReProg *p, ReOp op) {
-  if (p->node_count >= RE_MAX_NODES) {
-    py_throw("PatternError", "regex pattern too complex");
-  }
-  int idx = p->node_count++;
-  memset(&p->nodes[idx], 0, sizeof(ReNode));
-  p->nodes[idx].op = op;
-  p->nodes[idx].out = -1;
-  p->nodes[idx].out1 = -1;
-  return idx;
-}
-
-typedef struct {
-  int start;
-  int end;
-} Frag;
-
-typedef struct {
-  ReProg *prog;
-  const char *pat;
-  size_t len;
-  size_t pos;
-} ReParser;
-
-static void skip_verbose(ReParser *rp) {
-  if (!(rp->prog->flags & RE_VERBOSE)) {
-    return;
-  }
-  while (rp->pos < rp->len) {
-    char c = rp->pat[rp->pos];
-    if (is_space_char((unsigned char)c)) {
-      rp->pos++;
-    } else if (c == '#') {
-      while (rp->pos < rp->len && rp->pat[rp->pos] != '\n') {
-        rp->pos++;
-      }
-    } else {
-      break;
-    }
-  }
-}
-
-static Frag parse_alt(ReParser *rp);
-
-static int parse_escape_char(ReParser *rp) {
-  if (rp->pos >= rp->len) {
-    py_throw("PatternError", "bad escape (end of pattern)");
-  }
-  unsigned char c = (unsigned char)rp->pat[rp->pos++];
-  switch (c) {
-  case 'n':
-    return '\n';
-  case 'r':
-    return '\r';
-  case 't':
-    return '\t';
-  case 'f':
-    return '\f';
-  case 'v':
-    return '\v';
-  case 'a':
-    return '\a';
-  case 'x': {
-    if (rp->pos + 2 > rp->len) {
-      py_throw("PatternError", "incomplete \\x escape");
-    }
-    char hex[3] = {rp->pat[rp->pos], rp->pat[rp->pos + 1], 0};
-    rp->pos += 2;
-    return (int)strtol(hex, NULL, 16);
-  }
+static const char *pattern_error_message(ZxRegexError error) {
+  switch (error) {
+  case ZX_REGEX_NO_MEMORY:
+    return "out of memory";
+  case ZX_REGEX_STEP_LIMIT:
+    return "regex match step limit exceeded";
+  case ZX_REGEX_TOO_COMPLEX:
+    return "regex pattern too complex";
+  case ZX_REGEX_BAD_ESCAPE:
+    return "bad escape (end of pattern)";
+  case ZX_REGEX_SHORT_HEX_ESCAPE:
+    return "incomplete \\x escape";
+  case ZX_REGEX_TOO_MANY_CLASSES:
+    return "too many character classes";
+  case ZX_REGEX_BAD_CLASS_ESCAPE:
+    return "bad escape in character class";
+  case ZX_REGEX_BAD_RANGE:
+    return "bad character range";
+  case ZX_REGEX_UNCLOSED_CLASS:
+    return "unterminated character set";
+  case ZX_REGEX_UNCLOSED_NAME:
+    return "unterminated group name";
+  case ZX_REGEX_TOO_MANY_GROUPS:
+    return "too many capturing groups";
+  case ZX_REGEX_BAD_EXTENSION:
+    return "unsupported group extension";
+  case ZX_REGEX_UNCLOSED_GROUP:
+    return "missing ), unterminated subpattern";
+  case ZX_REGEX_BAD_REPEAT:
+    return "min repeat greater than max repeat";
+  case ZX_REGEX_UNBALANCED_GROUP:
+    return "unbalanced parenthesis";
   default:
-    return c;
+    return "invalid pattern";
   }
 }
 
-static int parse_class(ReParser *rp) {
-  if (rp->prog->class_count >= 128) {
-    py_throw("PatternError", "too many character classes");
+static ZxRegex *compile_pattern(zx_value pattern, int flags) {
+  int options = (flags & RE_IGNORECASE ? ZX_REGEX_IGNORECASE : 0) |
+                (flags & RE_MULTILINE ? ZX_REGEX_MULTILINE : 0) |
+                (flags & RE_DOTALL ? ZX_REGEX_DOTALL : 0) |
+                (flags & RE_VERBOSE ? ZX_REGEX_VERBOSE : 0);
+  size_t length;
+  char *bytes = py_cstr(pattern, &length);
+  ZxRegexError error;
+  ZxRegex *prog = zx_regex_compile(bytes, length, options, &error);
+  free(bytes);
+  if (!prog) {
+    py_throw(error == ZX_REGEX_NO_MEMORY ? "RuntimeError" : "PatternError",
+             pattern_error_message(error));
   }
-  int idx = rp->prog->class_count++;
-  ReClass *c = &rp->prog->classes[idx];
-  memset(c, 0, sizeof(*c));
-  if (rp->pos < rp->len && rp->pat[rp->pos] == '^') {
-    c->negated = 1;
-    rp->pos++;
-  }
-  int first = 1;
-  while (rp->pos < rp->len) {
-    unsigned char ch = (unsigned char)rp->pat[rp->pos];
-    if (ch == ']' && !first) {
-      rp->pos++;
-      return idx;
-    }
-    first = 0;
-    rp->pos++;
-    int val = ch;
-    if (ch == '\\') {
-      if (rp->pos >= rp->len) {
-        py_throw("PatternError", "bad escape in character class");
-      }
-      unsigned char esc = (unsigned char)rp->pat[rp->pos];
-      if (esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' ||
-          esc == 'S') {
-        rp->pos++;
-        cls_add_escape(c, esc);
-        continue;
-      }
-      val = parse_escape_char(rp);
-    }
-    if (rp->pos + 1 < rp->len && rp->pat[rp->pos] == '-' &&
-        rp->pat[rp->pos + 1] != ']') {
-      rp->pos++;
-      int end = (unsigned char)rp->pat[rp->pos++];
-      if (end == '\\') {
-        end = parse_escape_char(rp);
-      }
-      if (end < val) {
-        py_throw("PatternError", "bad character range");
-      }
-      for (int b = val; b <= end; b++) {
-        cls_set(c, b);
-      }
-    } else {
-      cls_set(c, val);
-    }
-  }
-  py_throw("PatternError", "unterminated character set");
+  return prog;
 }
 
-static int parse_int_digits(ReParser *rp, int *out) {
-  size_t start = rp->pos;
-  int v = 0;
-  while (rp->pos < rp->len && is_digit_char((unsigned char)rp->pat[rp->pos])) {
-    v = v * 10 + (rp->pat[rp->pos++] - '0');
+static void finish_search(ZxRegex *prog, char *str, ZxRegexError error) {
+  zx_regex_free(prog);
+  free(str);
+  if (error != ZX_REGEX_OK) {
+    py_throw("RuntimeError", pattern_error_message(error));
   }
-  if (rp->pos == start) {
-    return 0;
-  }
-  *out = v;
-  return 1;
-}
-
-static Frag clone_frag(ReProg *p, Frag f, int *remap, int depth) {
-  if (depth > 64) {
-    py_throw("PatternError", "repetition too deep");
-  }
-  int base = p->node_count;
-  /* Simple fragment duplication for bounded {m,n} counts via re-parsing is
-   * handled directly by saving parser offsets! */
-  (void)f;
-  (void)remap;
-  return (Frag){base, base};
-}
-
-static Frag parse_atom(ReParser *rp) {
-  skip_verbose(rp);
-  if (rp->pos >= rp->len) {
-    int n = emit_node(rp->prog, NODE_EMPTY);
-    return (Frag){n, n};
-  }
-  unsigned char ch = (unsigned char)rp->pat[rp->pos++];
-  if (ch == '.') {
-    int n = emit_node(rp->prog, NODE_ANY);
-    return (Frag){n, n};
-  }
-  if (ch == '^') {
-    int n = emit_node(rp->prog, NODE_ANCHOR_BOL);
-    return (Frag){n, n};
-  }
-  if (ch == '$') {
-    int n = emit_node(rp->prog, NODE_ANCHOR_EOL);
-    return (Frag){n, n};
-  }
-  if (ch == '[') {
-    int cls = parse_class(rp);
-    int n = emit_node(rp->prog, NODE_CLASS);
-    rp->prog->nodes[n].cls_index = cls;
-    return (Frag){n, n};
-  }
-  if (ch == '\\') {
-    if (rp->pos >= rp->len) {
-      py_throw("PatternError", "bad escape (end of pattern)");
-    }
-    unsigned char esc = (unsigned char)rp->pat[rp->pos];
-    if (esc == 'A') {
-      rp->pos++;
-      int n = emit_node(rp->prog, NODE_ANCHOR_BOS);
-      return (Frag){n, n};
-    }
-    if (esc == 'Z') {
-      rp->pos++;
-      int n = emit_node(rp->prog, NODE_ANCHOR_EOS);
-      return (Frag){n, n};
-    }
-    if (esc == 'b') {
-      rp->pos++;
-      int n = emit_node(rp->prog, NODE_WORD_BOUNDARY);
-      return (Frag){n, n};
-    }
-    if (esc == 'B') {
-      rp->pos++;
-      int n = emit_node(rp->prog, NODE_NON_WORD_BOUNDARY);
-      return (Frag){n, n};
-    }
-    if (esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' ||
-        esc == 'S') {
-      rp->pos++;
-      if (rp->prog->class_count >= 128) {
-        py_throw("PatternError", "too many character classes");
-      }
-      int idx = rp->prog->class_count++;
-      memset(&rp->prog->classes[idx], 0, sizeof(ReClass));
-      cls_add_escape(&rp->prog->classes[idx], esc);
-      int n = emit_node(rp->prog, NODE_CLASS);
-      rp->prog->nodes[n].cls_index = idx;
-      return (Frag){n, n};
-    }
-    if (esc >= '1' && esc <= '9') {
-      rp->pos++;
-      int n = emit_node(rp->prog, NODE_BACKREF);
-      rp->prog->nodes[n].group = esc - '0';
-      return (Frag){n, n};
-    }
-    int lit = parse_escape_char(rp);
-    int n = emit_node(rp->prog, NODE_LITERAL);
-    rp->prog->nodes[n].ch = lit;
-    return (Frag){n, n};
-  }
-  if (ch == '(') {
-    int capturing = 1;
-    int grp = 0;
-    if (rp->pos < rp->len && rp->pat[rp->pos] == '?') {
-      rp->pos++;
-      if (rp->pos < rp->len && rp->pat[rp->pos] == ':') {
-        rp->pos++;
-        capturing = 0;
-      } else if (rp->pos + 1 < rp->len && rp->pat[rp->pos] == 'P' &&
-                 rp->pat[rp->pos + 1] == '<') {
-        rp->pos += 2;
-        size_t ns = rp->pos;
-        while (rp->pos < rp->len && rp->pat[rp->pos] != '>') {
-          rp->pos++;
-        }
-        if (rp->pos >= rp->len) {
-          py_throw("PatternError", "unterminated group name");
-        }
-        size_t nlen = rp->pos - ns;
-        rp->pos++;
-        grp = ++rp->prog->group_count;
-        if (grp >= RE_MAX_GROUPS) {
-          py_throw("PatternError", "too many capturing groups");
-        }
-        rp->prog->group_names[grp] = (char *)malloc(nlen + 1);
-        memcpy(rp->prog->group_names[grp], rp->pat + ns, nlen);
-        rp->prog->group_names[grp][nlen] = 0;
-      } else if (rp->pos < rp->len && rp->pat[rp->pos] == '#') {
-        while (rp->pos < rp->len && rp->pat[rp->pos] != ')') {
-          rp->pos++;
-        }
-        if (rp->pos < rp->len) {
-          rp->pos++;
-        }
-        int n = emit_node(rp->prog, NODE_EMPTY);
-        return (Frag){n, n};
-      } else {
-        py_throw("PatternError", "unsupported group extension");
-      }
-    } else {
-      grp = ++rp->prog->group_count;
-      if (grp >= RE_MAX_GROUPS) {
-        py_throw("PatternError", "too many capturing groups");
-      }
-    }
-    Frag inner = parse_alt(rp);
-    skip_verbose(rp);
-    if (rp->pos >= rp->len || rp->pat[rp->pos] != ')') {
-      py_throw("PatternError", "missing ), unterminated subpattern");
-    }
-    rp->pos++;
-    if (!capturing) {
-      return inner;
-    }
-    int gs = emit_node(rp->prog, NODE_GROUP_START);
-    int ge = emit_node(rp->prog, NODE_GROUP_END);
-    rp->prog->nodes[gs].group = grp;
-    rp->prog->nodes[ge].group = grp;
-    rp->prog->nodes[gs].out = inner.start;
-    rp->prog->nodes[inner.end].out = ge;
-    return (Frag){gs, ge};
-  }
-  int n = emit_node(rp->prog, NODE_LITERAL);
-  rp->prog->nodes[n].ch = ch;
-  return (Frag){n, n};
-}
-
-static Frag parse_piece(ReParser *rp) {
-  skip_verbose(rp);
-  size_t saved = rp->pos;
-  Frag atom = parse_atom(rp);
-  skip_verbose(rp);
-  if (rp->pos >= rp->len) {
-    return atom;
-  }
-  char q = rp->pat[rp->pos];
-  if (q == '*' || q == '+' || q == '?') {
-    rp->pos++;
-    int lazy = 0;
-    if (rp->pos < rp->len && rp->pat[rp->pos] == '?') {
-      lazy = 1;
-      rp->pos++;
-    }
-    int split = emit_node(rp->prog, NODE_SPLIT);
-    int end = emit_node(rp->prog, NODE_EMPTY);
-    if (q == '*') {
-      rp->prog->nodes[split].out = lazy ? end : atom.start;
-      rp->prog->nodes[split].out1 = lazy ? atom.start : end;
-      rp->prog->nodes[atom.end].out = split;
-      return (Frag){split, end};
-    }
-    if (q == '+') {
-      rp->prog->nodes[atom.end].out = split;
-      rp->prog->nodes[split].out = lazy ? end : atom.start;
-      rp->prog->nodes[split].out1 = lazy ? atom.start : end;
-      return (Frag){atom.start, end};
-    }
-    rp->prog->nodes[split].out = lazy ? end : atom.start;
-    rp->prog->nodes[split].out1 = lazy ? atom.start : end;
-    rp->prog->nodes[atom.end].out = end;
-    return (Frag){split, end};
-  }
-  if (q == '{') {
-    size_t brace_pos = rp->pos;
-    rp->pos++;
-    int min_rep = 0, max_rep = -1;
-    if (parse_int_digits(rp, &min_rep)) {
-      if (rp->pos < rp->len && rp->pat[rp->pos] == '}') {
-        max_rep = min_rep;
-        rp->pos++;
-      } else if (rp->pos < rp->len && rp->pat[rp->pos] == ',') {
-        rp->pos++;
-        if (rp->pos < rp->len && rp->pat[rp->pos] == '}') {
-          max_rep = -1;
-          rp->pos++;
-        } else if (parse_int_digits(rp, &max_rep) && rp->pos < rp->len &&
-                   rp->pat[rp->pos] == '}') {
-          rp->pos++;
-        } else {
-          rp->pos = brace_pos;
-          return atom;
-        }
-      } else {
-        rp->pos = brace_pos;
-        return atom;
-      }
-      int lazy = 0;
-      if (rp->pos < rp->len && rp->pat[rp->pos] == '?') {
-        lazy = 1;
-        rp->pos++;
-      }
-      if (max_rep >= 0 && max_rep < min_rep) {
-        py_throw("PatternError", "min repeat greater than max repeat");
-      }
-      size_t after_pos = rp->pos;
-      int head = emit_node(rp->prog, NODE_EMPTY);
-      int tail = head;
-      /* Re-parse the atom for each required copy, keeping node graph clean. */
-      int first_used = 0;
-      if (min_rep > 0) {
-        rp->prog->nodes[tail].out = atom.start;
-        tail = atom.end;
-        first_used = 1;
-        for (int i = 1; i < min_rep; i++) {
-          rp->pos = saved;
-          Frag copy = parse_atom(rp);
-          rp->prog->nodes[tail].out = copy.start;
-          tail = copy.end;
-        }
-      }
-      if (max_rep < 0) {
-        Frag loop_atom;
-        if (!first_used) {
-          loop_atom = atom;
-        } else {
-          rp->pos = saved;
-          loop_atom = parse_atom(rp);
-        }
-        int split = emit_node(rp->prog, NODE_SPLIT);
-        int end = emit_node(rp->prog, NODE_EMPTY);
-        rp->prog->nodes[tail].out = split;
-        rp->prog->nodes[split].out = lazy ? end : loop_atom.start;
-        rp->prog->nodes[split].out1 = lazy ? loop_atom.start : end;
-        rp->prog->nodes[loop_atom.end].out = split;
-        tail = end;
-      } else {
-        int end = emit_node(rp->prog, NODE_EMPTY);
-        for (int i = min_rep; i < max_rep; i++) {
-          Frag opt;
-          if (!first_used && i == min_rep) {
-            opt = atom;
-            first_used = 1;
-          } else {
-            rp->pos = saved;
-            opt = parse_atom(rp);
-          }
-          int split = emit_node(rp->prog, NODE_SPLIT);
-          int next = emit_node(rp->prog, NODE_EMPTY);
-          rp->prog->nodes[tail].out = split;
-          rp->prog->nodes[split].out = lazy ? next : opt.start;
-          rp->prog->nodes[split].out1 = lazy ? opt.start : next;
-          rp->prog->nodes[opt.end].out = next;
-          tail = next;
-        }
-        rp->prog->nodes[tail].out = end;
-        tail = end;
-      }
-      rp->pos = after_pos;
-      return (Frag){head, tail};
-    }
-    rp->pos = brace_pos;
-  }
-  (void)clone_frag;
-  return atom;
-}
-
-static Frag parse_seq(ReParser *rp) {
-  int head = emit_node(rp->prog, NODE_EMPTY);
-  int tail = head;
-  while (rp->pos < rp->len) {
-    skip_verbose(rp);
-    if (rp->pos >= rp->len) {
-      break;
-    }
-    char c = rp->pat[rp->pos];
-    if (c == '|' || c == ')') {
-      break;
-    }
-    Frag piece = parse_piece(rp);
-    rp->prog->nodes[tail].out = piece.start;
-    tail = piece.end;
-  }
-  return (Frag){head, tail};
-}
-
-static Frag parse_alt(ReParser *rp) {
-  Frag left = parse_seq(rp);
-  skip_verbose(rp);
-  if (rp->pos >= rp->len || rp->pat[rp->pos] != '|') {
-    return left;
-  }
-  int end = emit_node(rp->prog, NODE_EMPTY);
-  int cur = emit_node(rp->prog, NODE_SPLIT);
-  rp->prog->nodes[cur].out = left.start;
-  rp->prog->nodes[left.end].out = end;
-  while (rp->pos < rp->len && rp->pat[rp->pos] == '|') {
-    rp->pos++;
-    Frag branch = parse_seq(rp);
-    skip_verbose(rp);
-    if (rp->pos < rp->len && rp->pat[rp->pos] == '|') {
-      int next_split = emit_node(rp->prog, NODE_SPLIT);
-      rp->prog->nodes[cur].out1 = next_split;
-      rp->prog->nodes[next_split].out = branch.start;
-      rp->prog->nodes[branch.end].out = end;
-      cur = next_split;
-    } else {
-      rp->prog->nodes[cur].out1 = branch.start;
-      rp->prog->nodes[branch.end].out = end;
-    }
-  }
-  return (Frag){cur, end};
-}
-
-static ReProg *re_compile_prog(const char *pat, size_t len, int flags) {
-  ReProg *p = (ReProg *)calloc(1, sizeof(ReProg));
-  if (!p) {
-    py_throw("RuntimeError", "out of memory");
-  }
-  p->flags = flags;
-  p->pat_len = len;
-  p->pattern = (char *)malloc(len + 1);
-  memcpy(p->pattern, pat, len);
-  p->pattern[len] = 0;
-
-  ReParser rp = {p, pat, len, 0};
-  Frag root = parse_alt(&rp);
-  if (rp.pos < len) {
-    py_throw("PatternError", "unbalanced parenthesis");
-  }
-  int match_node = emit_node(p, NODE_MATCH);
-  p->nodes[root.end].out = match_node;
-  return p;
-}
-
-static void re_free_prog(ReProg *p) {
-  if (!p) {
-    return;
-  }
-  for (int i = 0; i < RE_MAX_GROUPS; i++) {
-    free(p->group_names[i]);
-  }
-  free(p->pattern);
-  free(p);
-}
-
-static int re_exec_node2(const ReProg *p, int node_idx, const char *str, size_t len,
-                         size_t pos, ReState *st, int fullmatch) {
-  if (++st->steps > RE_MAX_STEPS) {
-    return 0;
-  }
-  if (node_idx < 0) {
-    return 0;
-  }
-  const ReNode *n = &p->nodes[node_idx];
-  if (n->op == NODE_MATCH) {
-    if (fullmatch && pos != len) {
-      return 0;
-    }
-    st->end[0] = (int)pos;
-    return 1;
-  }
-  switch (n->op) {
-  case NODE_EMPTY:
-  case NODE_JMP:
-    return re_exec_node2(p, n->out, str, len, pos, st, fullmatch);
-  case NODE_LITERAL: {
-    if (pos >= len) {
-      return 0;
-    }
-    int b = (unsigned char)str[pos];
-    int ok = (p->flags & RE_IGNORECASE) ? (ascii_lower(b) == ascii_lower(n->ch))
-                                        : (b == n->ch);
-    return ok && re_exec_node2(p, n->out, str, len, pos + 1, st, fullmatch);
-  }
-  case NODE_ANY: {
-    if (pos >= len) {
-      return 0;
-    }
-    if (!(p->flags & RE_DOTALL) && str[pos] == '\n') {
-      return 0;
-    }
-    return re_exec_node2(p, n->out, str, len, pos + 1, st, fullmatch);
-  }
-  case NODE_CLASS: {
-    if (pos >= len) {
-      return 0;
-    }
-    if (!cls_test(&p->classes[n->cls_index], (unsigned char)str[pos],
-                  p->flags & RE_IGNORECASE)) {
-      return 0;
-    }
-    return re_exec_node2(p, n->out, str, len, pos + 1, st, fullmatch);
-  }
-  case NODE_ANCHOR_BOL: {
-    int ok =
-        (pos == 0) || ((p->flags & RE_MULTILINE) && pos > 0 && str[pos - 1] == '\n');
-    return ok && re_exec_node2(p, n->out, str, len, pos, st, fullmatch);
-  }
-  case NODE_ANCHOR_EOL: {
-    int ok =
-        (pos == len) || ((p->flags & RE_MULTILINE) && pos < len && str[pos] == '\n');
-    return ok && re_exec_node2(p, n->out, str, len, pos, st, fullmatch);
-  }
-  case NODE_ANCHOR_BOS:
-    return (pos == 0) && re_exec_node2(p, n->out, str, len, pos, st, fullmatch);
-  case NODE_ANCHOR_EOS:
-    return (pos == len) && re_exec_node2(p, n->out, str, len, pos, st, fullmatch);
-  case NODE_WORD_BOUNDARY:
-  case NODE_NON_WORD_BOUNDARY: {
-    int left = pos > 0 && is_word_char((unsigned char)str[pos - 1]);
-    int right = pos < len && is_word_char((unsigned char)str[pos]);
-    int bound = (left != right);
-    int ok = (n->op == NODE_WORD_BOUNDARY) ? bound : !bound;
-    return ok && re_exec_node2(p, n->out, str, len, pos, st, fullmatch);
-  }
-  case NODE_GROUP_START: {
-    int prev = st->start[n->group];
-    st->start[n->group] = (int)pos;
-    if (re_exec_node2(p, n->out, str, len, pos, st, fullmatch)) {
-      return 1;
-    }
-    st->start[n->group] = prev;
-    return 0;
-  }
-  case NODE_GROUP_END: {
-    int prev = st->end[n->group], last = st->last;
-    st->last = n->group;
-    st->end[n->group] = (int)pos;
-    if (re_exec_node2(p, n->out, str, len, pos, st, fullmatch)) {
-      return 1;
-    }
-    st->end[n->group] = prev;
-    st->last = last;
-    return 0;
-  }
-  case NODE_BACKREF: {
-    int g = n->group;
-    if (g > p->group_count || st->start[g] < 0 || st->end[g] < 0) {
-      return 0;
-    }
-    size_t glen = (size_t)(st->end[g] - st->start[g]);
-    if (pos + glen > len) {
-      return 0;
-    }
-    for (size_t i = 0; i < glen; i++) {
-      int a = (unsigned char)str[st->start[g] + i];
-      int b = (unsigned char)str[pos + i];
-      if ((p->flags & RE_IGNORECASE) ? (ascii_lower(a) != ascii_lower(b)) : (a != b)) {
-        return 0;
-      }
-    }
-    return re_exec_node2(p, n->out, str, len, pos + glen, st, fullmatch);
-  }
-  case NODE_SPLIT: {
-    if (re_exec_node2(p, n->out, str, len, pos, st, fullmatch)) {
-      return 1;
-    }
-    return re_exec_node2(p, n->out1, str, len, pos, st, fullmatch);
-  }
-  default:
-    return 0;
-  }
-}
-
-static int re_search_bytes(const ReProg *p, const char *str, size_t len,
-                           size_t start_pos, int anchored, int fullmatch,
-                           ReState *out_state) {
-  size_t max_start = anchored ? start_pos : len;
-  for (size_t pos = start_pos; pos <= max_start; pos++) {
-    ReState st;
-    for (int i = 0; i < RE_MAX_GROUPS; i++) {
-      st.start[i] = -1;
-      st.end[i] = -1;
-    }
-    st.steps = 0;
-    st.last = 0;
-    st.start[0] = (int)pos;
-    if (re_exec_node2(p, 0, str, len, pos, &st, fullmatch)) {
-      *out_state = st;
-      return 1;
-    }
-  }
-  return 0;
 }
 
 static size_t utf8_to_cp_index(const char *s, size_t byte_idx) {
@@ -938,9 +245,9 @@ static zx_value match_str(zx_value self, zx_value args) {
 
 static Value match_expand(Value self, Value args);
 
-static zx_value build_match_object(const ReProg *prog, zx_value pattern_obj,
+static zx_value build_match_object(const ZxRegex *prog, zx_value pattern_obj,
                                    zx_value str_obj, const char *utf8,
-                                   const ReState *st, zx_value gindex) {
+                                   const ZxRegexMatch *st, zx_value gindex) {
   zx_value starts = zxv_array();
   zx_value ends = zxv_array();
   for (int i = 0; i <= prog->group_count; i++) {
@@ -983,20 +290,20 @@ static zx_value pattern_exec(zx_value self, zx_value args, int anchored,
   size_t n = py_split_args(args, &kw);
   zx_value str_val = py_require_arg(args, n, 0, kw, "string");
   double pos = zx_number(py_arg(args, n, 1, kw, "pos", zx(0)));
-  size_t pat_len = 0, str_len = 0;
-  char *pat = py_cstr(zxv_get(self, zxv_string("pattern")), &pat_len);
-  char *str = py_cstr(str_val, &str_len);
+  size_t str_len = 0;
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
-  ReProg *prog = re_compile_prog(pat, pat_len, flags);
+  ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
+  char *str = py_cstr(str_val, &str_len);
+
   size_t chars = utf8_to_cp_index(str, str_len);
   double end = zx_number(py_arg(args, n, 2, kw, "endpos", zx(chars)));
   end = end < 0 ? 0 : end > chars ? chars : end;
   pos = pos < 0 ? 0 : pos > chars ? chars : pos;
   str_len = cp_to_byte_index(str, str_len, (size_t)end);
   size_t start_byte = cp_to_byte_index(str, str_len, (size_t)pos);
-  ReState st;
+  ZxRegexMatch st = {0};
   int found = pos <= end &&
-              re_search_bytes(prog, str, str_len, start_byte, anchored, fullmatch, &st);
+              zx_regex_search(prog, str, str_len, start_byte, anchored, fullmatch, &st);
   zx_value res = found ? build_match_object(prog, self, str_val, str, &st,
                                             zxv_get(self, zxv_string("groupindex")))
                        : zxv_null();
@@ -1004,9 +311,7 @@ static zx_value pattern_exec(zx_value self, zx_value args, int anchored,
     zx_set(res, "pos", pos);
     zx_set(res, "endpos", end);
   }
-  re_free_prog(prog);
-  free(pat);
-  free(str);
+  finish_search(prog, str, st.error);
   return res;
 }
 
@@ -1026,15 +331,15 @@ static zx_value pat_findall(zx_value self, zx_value args) {
   zx_value kw;
   size_t n = py_split_args(args, &kw);
   zx_value str_val = py_require_arg(args, n, 0, kw, "string");
-  size_t pat_len = 0, str_len = 0;
-  char *pat = py_cstr(zxv_get(self, zxv_string("pattern")), &pat_len);
-  char *str = py_cstr(str_val, &str_len);
+  size_t str_len = 0;
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
-  ReProg *prog = re_compile_prog(pat, pat_len, flags);
+  ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
+  char *str = py_cstr(str_val, &str_len);
+
   zx_value out = zxv_array();
   size_t pos = 0, count = 0;
-  ReState st;
-  while (pos <= str_len && re_search_bytes(prog, str, str_len, pos, 0, 0, &st)) {
+  ZxRegexMatch st = {0};
+  while (pos <= str_len && zx_regex_search(prog, str, str_len, pos, 0, 0, &st)) {
     if (prog->group_count == 0) {
       zxv_set(out, zxv_number((double)count++),
               py_str_n(str + st.start[0], (size_t)(st.end[0] - st.start[0])));
@@ -1058,9 +363,7 @@ static zx_value pat_findall(zx_value self, zx_value args) {
       pos++;
     }
   }
-  re_free_prog(prog);
-  free(pat);
-  free(str);
+  finish_search(prog, str, st.error);
   return out;
 }
 
@@ -1068,16 +371,16 @@ static zx_value pat_finditer(zx_value self, zx_value args) {
   zx_value kw;
   size_t n = py_split_args(args, &kw);
   zx_value str_val = py_require_arg(args, n, 0, kw, "string");
-  size_t pat_len = 0, str_len = 0;
-  char *pat = py_cstr(zxv_get(self, zxv_string("pattern")), &pat_len);
-  char *str = py_cstr(str_val, &str_len);
+  size_t str_len = 0;
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
-  ReProg *prog = re_compile_prog(pat, pat_len, flags);
+  ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
+  char *str = py_cstr(str_val, &str_len);
+
   zx_value gindex = zxv_get(self, zxv_string("groupindex"));
   zx_value out = zxv_array();
   size_t pos = 0, count = 0;
-  ReState st;
-  while (pos <= str_len && re_search_bytes(prog, str, str_len, pos, 0, 0, &st)) {
+  ZxRegexMatch st = {0};
+  while (pos <= str_len && zx_regex_search(prog, str, str_len, pos, 0, 0, &st)) {
     zxv_set(out, zxv_number((double)count++),
             build_match_object(prog, self, str_val, str, &st, gindex));
     pos = (size_t)st.end[0];
@@ -1085,14 +388,12 @@ static zx_value pat_finditer(zx_value self, zx_value args) {
       pos++;
     }
   }
-  re_free_prog(prog);
-  free(pat);
-  free(str);
+  finish_search(prog, str, st.error);
   return out;
 }
 
 static zx_value expand_replacement(const char *repl, size_t rlen, const char *str,
-                                   const ReState *st, int ngroups) {
+                                   const ZxRegexMatch *st, int ngroups) {
   zx_value parts = zxv_array();
   size_t idx = 0, seg = 0;
   for (size_t i = 0; i < rlen; i++) {
@@ -1133,19 +434,19 @@ static zx_value pat_sub_impl(zx_value self, zx_value args, int with_count) {
   zx_value str_val = py_require_arg(args, n, 1, kw, "string");
   int max_count = (int)zxv_as_number(py_arg(args, n, 2, kw, "count", zxv_number(0)));
   int is_fn = zxv_equal(zxv_typeof(repl_val), zxv_string("function"));
-  size_t pat_len = 0, str_len = 0, repl_len = 0;
-  char *pat = py_cstr(zxv_get(self, zxv_string("pattern")), &pat_len);
+  size_t str_len = 0, repl_len = 0;
+  int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
+  ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
   char *str = py_cstr(str_val, &str_len);
   char *repl = is_fn ? NULL : py_cstr(repl_val, &repl_len);
-  int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
-  ReProg *prog = re_compile_prog(pat, pat_len, flags);
+
   zx_value gindex = zxv_get(self, zxv_string("groupindex"));
   zx_value parts = zxv_array();
   size_t idx = 0, pos = 0, last_emit = 0;
   int subs = 0;
-  ReState st;
+  ZxRegexMatch st = {0};
   while (pos <= str_len && (max_count <= 0 || subs < max_count) &&
-         re_search_bytes(prog, str, str_len, pos, 0, 0, &st)) {
+         zx_regex_search(prog, str, str_len, pos, 0, 0, &st)) {
     if ((size_t)st.start[0] > last_emit) {
       zxv_set(parts, zxv_number((double)idx++),
               py_str_n(str + last_emit, (size_t)st.start[0] - last_emit));
@@ -1184,10 +485,8 @@ static zx_value pat_sub_impl(zx_value self, zx_value args, int with_count) {
             py_str_n(str + last_emit, str_len - last_emit));
   }
   zx_value out = zxv_method1(parts, "join", __zxv_empty_string());
-  re_free_prog(prog);
-  free(pat);
-  free(str);
   free(repl);
+  finish_search(prog, str, st.error);
   return with_count ? py_tuple_from_array(zxv_list(out, zxv_number((double)subs)))
                     : out;
 }
@@ -1205,17 +504,17 @@ static zx_value pat_split(zx_value self, zx_value args) {
   size_t n = py_split_args(args, &kw);
   zx_value str_val = py_require_arg(args, n, 0, kw, "string");
   int maxsplit = (int)zxv_as_number(py_arg(args, n, 1, kw, "maxsplit", zxv_number(0)));
-  size_t pat_len = 0, str_len = 0;
-  char *pat = py_cstr(zxv_get(self, zxv_string("pattern")), &pat_len);
-  char *str = py_cstr(str_val, &str_len);
+  size_t str_len = 0;
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
-  ReProg *prog = re_compile_prog(pat, pat_len, flags);
+  ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
+  char *str = py_cstr(str_val, &str_len);
+
   zx_value out = zxv_array();
   size_t idx = 0, pos = 0, last = 0;
   int splits = 0;
-  ReState st;
+  ZxRegexMatch st = {0};
   while (pos <= str_len && (maxsplit <= 0 || splits < maxsplit) &&
-         re_search_bytes(prog, str, str_len, pos, 0, 0, &st)) {
+         zx_regex_search(prog, str, str_len, pos, 0, 0, &st)) {
     if (st.end[0] == st.start[0]) {
       pos++;
       continue;
@@ -1233,9 +532,7 @@ static zx_value pat_split(zx_value self, zx_value args) {
     pos = last;
   }
   zxv_set(out, zxv_number((double)idx++), py_str_n(str + last, str_len - last));
-  re_free_prog(prog);
-  free(pat);
-  free(str);
+  finish_search(prog, str, st.error);
   return out;
 }
 
@@ -1243,7 +540,7 @@ static Value match_expand(Value self, Value args) {
   size_t n, len;
   char *format = py_cstr(zx_get(args, 0), &n);
   char *str = py_cstr(zx_get(self, "string"), &len);
-  ReState state;
+  ZxRegexMatch state;
   int groups = (int)zx_number(zx_get(self, "_ngroups"));
   for (int i = 0; i <= groups; i++) {
     int start = (int)zx_number(zx_get(zx_get(self, "_starts"), i));
@@ -1351,9 +648,7 @@ static zx_value re_compile_fn(zx_value ctx, zx_value args) {
   if (!py_absent(cached)) {
     return cached;
   }
-  size_t pat_len = 0;
-  char *pat = py_cstr(pat_val, &pat_len);
-  ReProg *prog = re_compile_prog(pat, pat_len, flags);
+  ZxRegex *prog = compile_pattern(pat_val, flags);
   zx_value gindex = zxv_object();
   for (int i = 1; i <= prog->group_count; i++) {
     if (prog->group_names[i]) {
@@ -1363,8 +658,7 @@ static zx_value re_compile_fn(zx_value ctx, zx_value args) {
   zx_value obj =
       zxv_record("pattern", pat_val, "flags", zxv_number((double)flags), "groups",
                  zxv_number((double)prog->group_count), "groupindex", gindex);
-  re_free_prog(prog);
-  free(pat);
+  zx_regex_free(prog);
   zx_set(obj, "$type", zx_get(ctx, "Pattern"));
   zx_set(obj, "_matchType", zx_get(ctx, "Match"));
   zx_set(obj, "scanner", zxv_bind(pat_scanner, obj));

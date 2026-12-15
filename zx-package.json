@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "name": "ziran/python-re",
+  "license": "BSD-3-Clause",
+  "description": "Python interfaces for re.",
+  "dependencies": {
+    "ziran/python": "fdb2dcc7080e6e6177c0bc1f550f3ac6fb334f2d",
+    "ziran/text": "2f048e3d914182399f319c87e5e22ce6296c6030"
+  },
+  "entries": {
+    "re": {
+      "source": "re.c",
+      "kind": "library"
+    }
+  },
+  "assets": [
+    "LICENSE"
+  ]
+}

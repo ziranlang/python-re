@@ -772,49 +772,36 @@ static void zx_module_init(void) {
   Value error = zxv_bind(pattern_error, zx_undefined());
   zx_set(error, "kind", "PatternError");
   zx_set(error, "__name__", "PatternError");
-  zxv_export("Pattern", pattern, "any");
-  zxv_export("Match", match, "any");
-  zxv_export("PatternError", error, "any");
-  zxv_export("error", error, "any");
-  zxv_export("RegexFlag", zxv_bind(regex_flag, zx_undefined()),
-             "(value: number) => number");
-  zxv_export("L", zx(4), "number");
-  zxv_export("LOCALE", zx(4), "number");
-  zxv_export("U", zx(32), "number");
-  zxv_export("UNICODE", zx(32), "number");
-  zxv_export("compile", zxv_bind(re_compile_fn, state),
-             "(pattern: string, flags?: number) => any");
-  zxv_export("match", zxv_bind(re_top_dispatch, zx_list(0, state)),
-             "(pattern: string, text: string, flags?: number) => any");
-  zxv_export("search", zxv_bind(re_top_dispatch, zx_list(1, state)),
-             "(pattern: string, text: string, flags?: number) => any");
-  zxv_export("fullmatch", zxv_bind(re_top_dispatch, zx_list(2, state)),
-             "(pattern: string, text: string, flags?: number) => any");
-  zxv_export("findall", zxv_bind(re_top_dispatch, zx_list(3, state)),
-             "(pattern: string, text: string, flags?: number) => any[]");
-  zxv_export("sub", zxv_bind(re_top_dispatch, zx_list(4, state)),
-             "(pattern: string, repl: any, text: string, count?: number, flags?: "
-             "number) => string");
-  zxv_export("subn", zxv_bind(re_top_dispatch, zx_list(5, state)),
-             "(pattern: string, repl: any, text: string, count?: number, flags?: "
-             "number) => any[]");
+  zxv_export("Pattern", pattern);
+  zxv_export("Match", match);
+  zxv_export("PatternError", error);
+  zxv_export("error", error);
+  zxv_export("RegexFlag", zxv_bind(regex_flag, zx_undefined()));
+  zxv_export("L", zx(4));
+  zxv_export("LOCALE", zx(4));
+  zxv_export("U", zx(32));
+  zxv_export("UNICODE", zx(32));
+  zxv_export("compile", zxv_bind(re_compile_fn, state));
+  zxv_export("match", zxv_bind(re_top_dispatch, zx_list(0, state)));
+  zxv_export("search", zxv_bind(re_top_dispatch, zx_list(1, state)));
+  zxv_export("fullmatch", zxv_bind(re_top_dispatch, zx_list(2, state)));
+  zxv_export("findall", zxv_bind(re_top_dispatch, zx_list(3, state)));
+  zxv_export("sub", zxv_bind(re_top_dispatch, zx_list(4, state)));
+  zxv_export("subn", zxv_bind(re_top_dispatch, zx_list(5, state)));
   zxv_export(
-      "split", zxv_bind(re_top_dispatch, zx_list(6, state)),
-      "(pattern: string, text: string, maxsplit?: number, flags?: number) => any[]");
-  zxv_export("finditer", zxv_bind(re_top_dispatch, zx_list(7, state)),
-             "(pattern: string, text: string, flags?: number) => any[]");
-  zxv_export("escape", zxv_bind(re_escape, zxv_undefined()),
-             "(pattern: string) => string");
-  zxv_export("purge", zxv_bind(re_purge, state), "() => null");
-  zxv_export("NOFLAG", zxv_number(0), "number");
-  zxv_export("I", zxv_number(RE_IGNORECASE), "number");
-  zxv_export("IGNORECASE", zxv_number(RE_IGNORECASE), "number");
-  zxv_export("M", zxv_number(RE_MULTILINE), "number");
-  zxv_export("MULTILINE", zxv_number(RE_MULTILINE), "number");
-  zxv_export("S", zxv_number(RE_DOTALL), "number");
-  zxv_export("DOTALL", zxv_number(RE_DOTALL), "number");
-  zxv_export("X", zxv_number(RE_VERBOSE), "number");
-  zxv_export("VERBOSE", zxv_number(RE_VERBOSE), "number");
-  zxv_export("A", zxv_number(RE_ASCII), "number");
-  zxv_export("ASCII", zxv_number(RE_ASCII), "number");
+      "split", zxv_bind(re_top_dispatch, zx_list(6, state)));
+  zxv_export("finditer", zxv_bind(re_top_dispatch, zx_list(7, state)));
+  zxv_export("escape", zxv_bind(re_escape, zxv_undefined()));
+  zxv_export("purge", zxv_bind(re_purge, state));
+  zxv_export("NOFLAG", zxv_number(0));
+  zxv_export("I", zxv_number(RE_IGNORECASE));
+  zxv_export("IGNORECASE", zxv_number(RE_IGNORECASE));
+  zxv_export("M", zxv_number(RE_MULTILINE));
+  zxv_export("MULTILINE", zxv_number(RE_MULTILINE));
+  zxv_export("S", zxv_number(RE_DOTALL));
+  zxv_export("DOTALL", zxv_number(RE_DOTALL));
+  zxv_export("X", zxv_number(RE_VERBOSE));
+  zxv_export("VERBOSE", zxv_number(RE_VERBOSE));
+  zxv_export("A", zxv_number(RE_ASCII));
+  zxv_export("ASCII", zxv_number(RE_ASCII));
 }

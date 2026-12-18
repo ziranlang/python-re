@@ -5,7 +5,7 @@
   "description": "Python interfaces for re.",
   "dependencies": {
     "ziran/python": "d37c126fa38cc1b01006ca281683e8384c124b12",
-    "ziran/text": "d5fa78c2468988fb1b6f9f505ee8b5dd14ba25dd"
+    "ziran/text": "8ed1ff796124cff35e9a72dad2581802b06ed025"
   },
   "entries": {
     "re": {

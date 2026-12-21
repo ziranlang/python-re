@@ -1,4 +1,5 @@
 #include "../python/py_common.h"
+#include "../python/py_text.h"
 #include "../text/regex.h"
 #include <zx.h>
 
@@ -140,16 +141,15 @@ static zx_value match_group(zx_value self, zx_value args) {
     if (s < 0 || e < 0) {
       return zxv_null();
     }
-    return zxv_method2(str, "slice", zxv_number((double)s), zxv_number((double)e));
+    return zxv_units(str, (double)s, (double)(e - s));
   }
   zx_value tuple = zxv_array();
   for (size_t i = 0; i < n; i++) {
     int idx = resolve_group_index(self, zxv_get(args, zxv_number((double)i)));
     int s = (int)zxv_as_number(zxv_get(starts, zxv_number((double)idx)));
     int e = (int)zxv_as_number(zxv_get(ends, zxv_number((double)idx)));
-    zx_value piece = (s < 0 || e < 0) ? zxv_null()
-                                      : zxv_method2(str, "slice", zxv_number((double)s),
-                                                    zxv_number((double)e));
+    zx_value piece =
+        (s < 0 || e < 0) ? zxv_null() : zxv_units(str, (double)s, (double)(e - s));
     zxv_set(tuple, zxv_number((double)i), piece);
   }
   return py_tuple_from_array(tuple);
@@ -167,9 +167,7 @@ static zx_value match_groups(zx_value self, zx_value args) {
   for (int i = 1; i <= ngroups; i++) {
     int s = (int)zxv_as_number(zxv_get(starts, zxv_number((double)i)));
     int e = (int)zxv_as_number(zxv_get(ends, zxv_number((double)i)));
-    zx_value val = (s < 0 || e < 0) ? def
-                                    : zxv_method2(str, "slice", zxv_number((double)s),
-                                                  zxv_number((double)e));
+    zx_value val = (s < 0 || e < 0) ? def : zxv_units(str, (double)s, (double)(e - s));
     zxv_set(out, zxv_number((double)(i - 1)), val);
   }
   return py_tuple_from_array(out);
@@ -191,9 +189,7 @@ static zx_value match_groupdict(zx_value self, zx_value args) {
     int idx = (int)zxv_as_number(zxv_get(gmap, name));
     int s = (int)zxv_as_number(zxv_get(starts, zxv_number((double)idx)));
     int e = (int)zxv_as_number(zxv_get(ends, zxv_number((double)idx)));
-    zx_value val = (s < 0 || e < 0) ? def
-                                    : zxv_method2(str, "slice", zxv_number((double)s),
-                                                  zxv_number((double)e));
+    zx_value val = (s < 0 || e < 0) ? def : zxv_units(str, (double)s, (double)(e - s));
     zxv_set(dict, name, val);
   }
   return dict;
@@ -424,7 +420,7 @@ static zx_value expand_replacement(const char *repl, size_t rlen, const char *st
   if (rlen > seg) {
     zxv_set(parts, zxv_number((double)idx++), py_str_n(repl + seg, rlen - seg));
   }
-  return zxv_method1(parts, "join", __zxv_empty_string());
+  return py_join(zxv_string(""), parts);
 }
 
 static zx_value pat_sub_impl(zx_value self, zx_value args, int with_count) {
@@ -484,7 +480,7 @@ static zx_value pat_sub_impl(zx_value self, zx_value args, int with_count) {
     zxv_set(parts, zxv_number((double)idx++),
             py_str_n(str + last_emit, str_len - last_emit));
   }
-  zx_value out = zxv_method1(parts, "join", __zxv_empty_string());
+  zx_value out = py_join(zxv_string(""), parts);
   free(repl);
   finish_search(prog, str, st.error);
   return with_count ? py_tuple_from_array(zxv_list(out, zxv_number((double)subs)))
@@ -788,8 +784,7 @@ static void zx_module_init(void) {
   zxv_export("findall", zxv_bind(re_top_dispatch, zx_list(3, state)));
   zxv_export("sub", zxv_bind(re_top_dispatch, zx_list(4, state)));
   zxv_export("subn", zxv_bind(re_top_dispatch, zx_list(5, state)));
-  zxv_export(
-      "split", zxv_bind(re_top_dispatch, zx_list(6, state)));
+  zxv_export("split", zxv_bind(re_top_dispatch, zx_list(6, state)));
   zxv_export("finditer", zxv_bind(re_top_dispatch, zx_list(7, state)));
   zxv_export("escape", zxv_bind(re_escape, zxv_undefined()));
   zxv_export("purge", zxv_bind(re_purge, state));

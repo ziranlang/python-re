@@ -1,15 +1,15 @@
 // Generated from the ZX01 image descriptor table.
-export const ASCII: number;
-export const A: number;
-export const VERBOSE: number;
-export const X: number;
-export const DOTALL: number;
-export const S: number;
-export const MULTILINE: number;
-export const M: number;
-export const IGNORECASE: number;
-export const I: number;
-export const NOFLAG: number;
+export declare const ASCII: number;
+export declare const A: number;
+export declare const VERBOSE: number;
+export declare const X: number;
+export declare const DOTALL: number;
+export declare const S: number;
+export declare const MULTILINE: number;
+export declare const M: number;
+export declare const IGNORECASE: number;
+export declare const I: number;
+export declare const NOFLAG: number;
 
 export declare function purge(...args: any[]): any;
 
@@ -33,14 +33,14 @@ export declare function match(...args: any[]): any;
 
 export declare function compile(...args: any[]): any;
 
-export const UNICODE: number;
-export const U: number;
-export const LOCALE: number;
-export const L: number;
+export declare const UNICODE: number;
+export declare const U: number;
+export declare const LOCALE: number;
+export declare const L: number;
 
 export declare function RegexFlag(...args: any[]): any;
 
-export const error: any;
-export const PatternError: any;
-export const Match: any;
-export const Pattern: any;
+export declare const error: any;
+export declare const PatternError: any;
+export declare const Match: any;
+export declare const Pattern: any;

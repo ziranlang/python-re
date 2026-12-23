@@ -4,7 +4,7 @@
   "license": "BSD-3-Clause",
   "description": "Python interfaces for re.",
   "dependencies": {
-    "ziran/python": "1ec10e6112514ca00069e4f21ff856981037f0ab",
+    "ziran/python": "aa15b5a72c166058ed9faedeb5f219f60a3b46fb",
     "ziran/text": "d08a05240b94a737f3b98ed0d1ad377945a31307"
   },
   "entries": {

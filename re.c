@@ -589,6 +589,29 @@ static Value pat_scanner(Value self, Value args) {
   return scanner;
 }
 
+static Value add_note(Value err, Value args) {
+  Value note = zx_get(args, 0);
+  if (!zxv_is_string(note)) {
+    py_throw("TypeError", "note must be a str");
+  }
+  Value notes = zx_get(err, "__notes__");
+  if (py_absent(notes)) {
+    notes = zx_array();
+    zx_set(err, "__notes__", notes);
+  }
+  zx_set(notes, zx_length(notes), note);
+  return zx_null();
+}
+
+static Value with_traceback(Value err, Value args) {
+  Value tb = zx_get(args, 0);
+  if (!py_absent(tb) && !zx_equal(zx_get(tb, "kind"), zx("traceback"))) {
+    py_throw("TypeError", "__traceback__ must be a traceback or None");
+  }
+  zx_set(err, "__traceback__", py_absent(tb) ? zx_null() : tb);
+  return err;
+}
+
 static Value pattern_error(Value ctx, Value args) {
   (void)ctx;
   Value msg = zx_get(args, 0), pattern = zx_get(args, 1), pos = zx_get(args, 2);
@@ -608,7 +631,20 @@ static Value pattern_error(Value ctx, Value args) {
     }
     zx_set(err, "lineno", line);
     zx_set(err, "colno", col);
+    msg = zx_join(msg, " at position ", zx_text(pos));
+    for (int i = 0; i < zx_length(pattern); i++) {
+      if (zx_char_code(pattern, i) == 10) {
+        msg = zx_join(msg, " (line ", zx_text(zx(line)), ", column ", zx_text(zx(col)),
+                      ")");
+        break;
+      }
+    }
   }
+  zx_set(err, "message", msg);
+  zx_set(err, "args", py_tuple_from_array(zx_list(msg)));
+  zx_set(err, "__traceback__", zx_null());
+  zx_set(err, "add_note", zxv_bind(add_note, err));
+  zx_set(err, "with_traceback", zxv_bind(with_traceback, err));
   return err;
 }
 
@@ -617,6 +653,89 @@ static Value regex_flag(Value ctx, Value args) {
   Value v = zx_get(args, 0);
   if (!zxv_is_number(v) || zx_number(v) != floor(zx_number(v))) {
     py_throw("ValueError", "not a regex flag");
+  }
+  return v;
+}
+
+/* RegexFlag values use the SDK's exact integer range. Expose inherited
+ * operations on the class so callers can keep using numeric bit masks. */
+static int little_endian(Value order) {
+  if (py_absent(order) || zx_equal(order, zx("big"))) {
+    return 0;
+  }
+  if (zx_equal(order, zx("little"))) {
+    return 1;
+  }
+  py_throw("ValueError", "byteorder must be either little or big");
+}
+
+static Value flag_from_bytes(Value ctx, Value args) {
+  (void)ctx;
+  Value data = zx_get(args, 0);
+  int little = little_endian(zx_get(args, 1));
+  if (!py_is_bytes(data) && !zxv_is_array(data)) {
+    py_throw("TypeError", "expected a byte sequence");
+  }
+  double n = 0;
+  for (int i = 0; i < zx_length(data); i++) {
+    Value byte = zx_get(data, little ? zx_length(data) - 1 - i : i);
+    double b = zx_number(byte);
+    if (!zxv_is_number(byte) || !(b >= 0 && b <= 255 && floor(b) == b)) {
+      py_throw("ValueError", "bytes must be in range(0, 256)");
+    }
+    n = n * 256 + b;
+    if (n > 9007199254740991.0) {
+      py_throw("OverflowError", "flag exceeds exact integer range");
+    }
+  }
+  return zxv_number(n);
+}
+
+static Value flag_operation(Value op, Value args) {
+  Value v = regex_flag(op, args);
+  double n = zx_number(v);
+  if (!(n >= -9007199254740991.0 && n <= 9007199254740991.0)) {
+    py_throw("OverflowError", "flag exceeds exact integer range");
+  }
+  if (zx_equal(op, zx("as_integer_ratio"))) {
+    return py_tuple_from_array(zx_list(v, 1));
+  }
+  if (zx_equal(op, zx("is_integer"))) {
+    return zx_bool(1);
+  }
+  if (zx_equal(op, zx("denominator"))) {
+    return zx(1);
+  }
+  if (zx_equal(op, zx("imag"))) {
+    return zx(0);
+  }
+  if (zx_equal(op, zx("to_bytes"))) {
+    Value size = zx_get(args, 1);
+    double len = py_absent(size) ? 1 : zx_number(size);
+    if (!(len >= 0 && len <= 16777216 && len == floor(len))) {
+      py_throw("ValueError", "invalid byte length");
+    }
+    int little = little_endian(zx_get(args, 2));
+    if (n < 0) {
+      py_throw("OverflowError", "cannot convert negative int to unsigned");
+    }
+    Value bytes = zxv_new_bytes(zxv_number(len));
+    for (int i = 0; i < (int)len && n; i++) {
+      zx_set(bytes, little ? i : (int)len - 1 - i, zxv_number(fmod(n, 256)));
+      n = floor(n / 256);
+    }
+    if (n) {
+      py_throw("OverflowError", "int too big to convert");
+    }
+    return bytes;
+  }
+  if (zx_equal(op, zx("bit_length")) || zx_equal(op, zx("bit_count"))) {
+    int bits = 0, ones = 0;
+    for (n = fabs(n); n; n = floor(n / 2)) {
+      bits++;
+      ones += (int)fmod(n, 2);
+    }
+    return zxv_number(zx_equal(op, zx("bit_length")) ? bits : ones);
   }
   return v;
 }
@@ -772,7 +891,37 @@ static void zx_module_init(void) {
   zxv_export("Match", match);
   zxv_export("PatternError", error);
   zxv_export("error", error);
-  zxv_export("RegexFlag", zxv_bind(regex_flag, zx_undefined()));
+  Value flags = zxv_bind(regex_flag, zx_undefined());
+  zx_set(flags, "from_bytes", zxv_bind(flag_from_bytes, zx_null()));
+  zx_set(flags, "ASCII", RE_ASCII);
+  zx_set(flags, "IGNORECASE", RE_IGNORECASE);
+  zx_set(flags, "LOCALE", 4);
+  zx_set(flags, "MULTILINE", RE_MULTILINE);
+  zx_set(flags, "DOTALL", RE_DOTALL);
+  zx_set(flags, "UNICODE", 32);
+  zx_set(flags, "VERBOSE", RE_VERBOSE);
+  zx_set(flags, "DEBUG", 128);
+  zx_set(flags, "NOFLAG", 0);
+  zx_set(flags, "A", 256);
+  zx_set(flags, "I", 2);
+  zx_set(flags, "L", 4);
+  zx_set(flags, "M", 8);
+  zx_set(flags, "S", 16);
+  zx_set(flags, "U", 32);
+  zx_set(flags, "X", 64);
+  zx_set(flags, "to_bytes", zxv_bind(flag_operation, zx("to_bytes")));
+  zx_set(flags, "bit_length", zxv_bind(flag_operation, zx("bit_length")));
+  zx_set(flags, "bit_count", zxv_bind(flag_operation, zx("bit_count")));
+  zx_set(flags, "as_integer_ratio", zxv_bind(flag_operation, zx("as_integer_ratio")));
+  zx_set(flags, "conjugate", zxv_bind(flag_operation, zx("conjugate")));
+  zx_set(flags, "is_integer", zxv_bind(flag_operation, zx("is_integer")));
+  zx_set(flags, "real", zx_props("__get__", zxv_bind(flag_operation, zx("real"))));
+  zx_set(flags, "imag", zx_props("__get__", zxv_bind(flag_operation, zx("imag"))));
+  zx_set(flags, "numerator",
+         zx_props("__get__", zxv_bind(flag_operation, zx("numerator"))));
+  zx_set(flags, "denominator",
+         zx_props("__get__", zxv_bind(flag_operation, zx("denominator"))));
+  zxv_export("RegexFlag", flags);
   zxv_export("L", zx(4));
   zxv_export("LOCALE", zx(4));
   zxv_export("U", zx(32));

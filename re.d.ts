@@ -37,9 +37,7 @@ export declare const UNICODE: number;
 export declare const U: number;
 export declare const LOCALE: number;
 export declare const L: number;
-
-export declare function RegexFlag(...args: any[]): any;
-
+export declare const RegexFlag: any;
 export declare const error: any;
 export declare const PatternError: any;
 export declare const Match: any;

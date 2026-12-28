@@ -33,6 +33,10 @@ static const char *pattern_error_message(ZxRegexError error) {
     return "unterminated group name";
   case ZX_REGEX_TOO_MANY_GROUPS:
     return "too many capturing groups";
+  case ZX_REGEX_VARIABLE_LOOKBEHIND:
+    return "look-behind requires fixed-width pattern";
+  case ZX_REGEX_BAD_UTF8:
+    return "invalid UTF-8 pattern";
   case ZX_REGEX_BAD_EXTENSION:
     return "unsupported group extension";
   case ZX_REGEX_UNCLOSED_GROUP:
@@ -128,10 +132,17 @@ static Value join_parts(int binary, Value parts) {
 }
 
 static ZxRegex *compile_pattern(zx_value pattern, int flags) {
-  int options = (flags & RE_IGNORECASE ? ZX_REGEX_IGNORECASE : 0) |
+  int options = ZX_REGEX_LOOKAROUND |
+                (flags & RE_IGNORECASE ? ZX_REGEX_IGNORECASE : 0) |
                 (flags & RE_MULTILINE ? ZX_REGEX_MULTILINE : 0) |
                 (flags & RE_DOTALL ? ZX_REGEX_DOTALL : 0) |
                 (flags & RE_VERBOSE ? ZX_REGEX_VERBOSE : 0);
+  if (zxv_is_string(pattern)) {
+    options |= ZX_REGEX_UTF8;
+    if (!(flags & RE_ASCII)) {
+      options |= ZX_REGEX_UNICODE_CLASSES | ZX_REGEX_SEPARATOR_SPACE;
+    }
+  }
   size_t length;
   char *bytes = pattern_data(pattern, &length);
   ZxRegexError error;

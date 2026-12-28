@@ -32,3 +32,15 @@ cache keys have their own prefix and one unit per byte. The Python buffer
 helpers supply contiguous data and preserve bytes in captures, replacement
 pieces and split results. `py_literal_repr` handles both matched values and
 exception filenames. No extra expression engine or CPython source is used.
+
+## Assertions and Unicode classes
+
+The shared C99 matcher in `text/regex.h` evaluates lookahead and fixed-width
+lookbehind using its existing stack of backtracking choices. It tracks widths
+in characters for text patterns and bytes for binary patterns. Python enables
+UTF-8 matching for strings, including under `re.ASCII`, which only changes
+the character classes. Default string patterns use the shared Unicode 15.1
+classification tables and treat U+001C through U+001F as whitespace. Case
+folding remains ASCII. The reference is CPython 3.13.5 `re` and the installed
+`textwrap.TextWrapper.wordsep_re` pattern. The split and assertion tests cover
+positive and negative assertions, nested groups, captures and binary input.

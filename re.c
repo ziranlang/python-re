@@ -612,24 +612,42 @@ static Value pattern_error(Value ctx, Value args) {
                        py_absent(pos) ? zx_null() : pos, "lineno", zx_null(), "colno",
                        zx_null());
   if (!py_absent(pos) && !py_absent(pattern)) {
-    int line = 1, col = 1;
-    for (int i = 0; i < zx_number(pos) && i < zx_length(pattern); i++) {
-      if (zx_char_code(pattern, i) == 10) {
-        line++;
-        col = 1;
+    /* Python indexes bytes directly, and strings by code point. A negative
+     * search bound is relative to the end, but colno uses the original pos. */
+    int bytes = py_is_bytes(pattern);
+    size_t length = (size_t)zx_length(pattern);
+    double stop = zx_number(pos);
+    if (stop < 0) {
+      if (bytes) {
+        stop += length;
       } else {
-        col++;
+        for (size_t at = 0; at < length; stop++) {
+          py_string_point(pattern, &at);
+        }
       }
     }
+    int line = 1, multiline = 0;
+    double last = -1;
+    size_t at = 0;
+    for (size_t index = 0; at < length; index++) {
+      unsigned point = bytes ? (unsigned)zx_number(zx_get(pattern, at++))
+                             : py_string_point(pattern, &at);
+      if (point == 10) {
+        multiline = 1;
+        if (index >= stop) {
+          break;
+        }
+        line++;
+        last = index;
+      }
+    }
+    double col = zx_number(pos) - last;
     zx_set(err, "lineno", line);
     zx_set(err, "colno", col);
     msg = zx_join(msg, " at position ", zx_text(pos));
-    for (int i = 0; i < zx_length(pattern); i++) {
-      if (zx_char_code(pattern, i) == 10) {
-        msg = zx_join(msg, " (line ", zx_text(zx(line)), ", column ", zx_text(zx(col)),
-                      ")");
-        break;
-      }
+    if (multiline) {
+      msg = zx_join(msg, " (line ", zx_text(zx(line)), ", column ", zx_text(zx(col)),
+                    ")");
     }
   }
   zx_set(err, "message", msg);

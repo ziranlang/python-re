@@ -13,3 +13,10 @@ The reference comparison uses the installed CPython 3.13.5 `re` module
 addresses capture extraction and search bounds. It does not give the byte
 engine Unicode character semantics for every pattern operator or implement
 retrying a nonempty alternative at the same offset after an empty match.
+
+`PatternError` counts newlines before the search bound, then reports a
+one-based column relative to the last newline. The same `py_string_point`
+iterator handles text errors, including astral characters. Byte patterns
+use the original bytes without decoding. Negative bounds use Python's
+slice convention for the search and the supplied position for the column.
+CPython 3.13.5 supplied the reference results for both representations.

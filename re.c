@@ -46,13 +46,94 @@ static const char *pattern_error_message(ZxRegexError error) {
   }
 }
 
+/* The shared regex engine accepts explicit lengths. Bytes keep the engine's
+ * offsets, while str subjects are encoded and indexed by code point. */
+static char *pattern_data(Value value, size_t *length) {
+  return zxv_is_string(value) ? py_cstr(value, length)
+                              : (char *)py_bytes_data(value, length);
+}
+
+static Value piece(int binary, const char *data, size_t size) {
+  return binary ? py_make_bytes((const uint8_t *)data, size) : py_str_n(data, size);
+}
+
+static int check_subject(Value self, Value subject) {
+  int binary = !zxv_is_string(zx_get(self, "pattern"));
+  if (zxv_is_string(subject)) {
+    if (binary) {
+      py_throw("TypeError", "cannot use a bytes pattern on a string-like object");
+    }
+  } else if (!py_is_bytes(subject) &&
+             (py_absent(subject) || !zx_truth(zx_get(subject, "$buffer")))) {
+    py_throw_val("TypeError", zx_join("expected string or bytes-like object, got '",
+                                      py_type_name(subject), "'"));
+  } else if (!binary) {
+    py_throw("TypeError", "cannot use a string pattern on a bytes-like object");
+  }
+  return binary;
+}
+
+/* The cache stores strings. Use one unit per byte and a separate namespace
+ * so invalid UTF-8, embedded zeros and ASCII text cannot alias other keys. */
+static Value pattern_key(Value pattern, int flags) {
+  if (zxv_is_string(pattern)) {
+    return zx_join(zx_text(flags), ":", pattern);
+  }
+  size_t size = (size_t)zx_length(pattern);
+  unsigned short *units = malloc((size ? size : 1) * sizeof *units);
+  if (!units) {
+    py_throw("MemoryError", "out of memory");
+  }
+  for (size_t i = 0; i < size; i++) {
+    units[i] = (unsigned short)zx_number(zx_get(pattern, i));
+  }
+  Value key = zxv_units_from(units, (unsigned)size);
+  free(units);
+  return zx_join(zx_text(flags), "b:", key);
+}
+
+static Value join_parts(int binary, Value parts) {
+  if (!binary) {
+    for (size_t i = 0; i < (size_t)zx_length(parts); i++) {
+      Value part = zx_get(parts, i);
+      if (!zxv_is_string(part)) {
+        py_throw_val("TypeError",
+                     zx_join("sequence item ", zx_text(i), ": expected str instance, ",
+                             py_type_name(part), " found"));
+      }
+    }
+    return zxv_join_items(parts, zx(""));
+  }
+  size_t count = (size_t)zx_length(parts), size = 0;
+  for (size_t i = 0; i < count; i++) {
+    Value part = py_contiguous_bytes(zx_get(parts, i));
+    if (!py_is_bytes(part)) {
+      py_throw_val("TypeError", zx_join("sequence item ", zx_text(i),
+                                        ": expected a bytes-like object, ",
+                                        py_type_name(part), " found"));
+    }
+    zx_set(parts, i, part);
+    size += (size_t)zx_length(part);
+  }
+  Value out = zxv_new_bytes(zx(size));
+  size_t offset = 0;
+  for (size_t i = 0; i < count; i++) {
+    Value part = zx_get(parts, i);
+    size_t length = (size_t)zx_length(part);
+    for (size_t j = 0; j < length; j++) {
+      zx_set(out, offset++, zx_get(part, j));
+    }
+  }
+  return out;
+}
+
 static ZxRegex *compile_pattern(zx_value pattern, int flags) {
   int options = (flags & RE_IGNORECASE ? ZX_REGEX_IGNORECASE : 0) |
                 (flags & RE_MULTILINE ? ZX_REGEX_MULTILINE : 0) |
                 (flags & RE_DOTALL ? ZX_REGEX_DOTALL : 0) |
                 (flags & RE_VERBOSE ? ZX_REGEX_VERBOSE : 0);
   size_t length;
-  char *bytes = py_cstr(pattern, &length);
+  char *bytes = pattern_data(pattern, &length);
   ZxRegexError error;
   ZxRegex *prog = zx_regex_compile(bytes, length, options, &error);
   free(bytes);
@@ -136,6 +217,22 @@ static Value group_text(Value match, int index, Value missing) {
     return missing;
   }
   Value text = zx_get(match, "string");
+  if (!zxv_is_string(text)) {
+    Value bytes = py_contiguous_bytes(text);
+    /* A bytearray may have shrunk since the match was created. */
+    int length = (int)zx_length(bytes);
+    if (end > length) {
+      end = length;
+    }
+    if (start > end) {
+      start = end;
+    }
+    Value result = zxv_new_bytes(zx(end - start));
+    for (int i = start; i < end; i++) {
+      zx_set(result, i - start, zx_get(bytes, i));
+    }
+    return result;
+  }
   if (!zx_truth(zx_get(match, "_wide"))) {
     return zxv_units(text, start, end - start);
   }
@@ -228,12 +325,8 @@ static zx_value match_str(zx_value self, zx_value args) {
   zx_value s = zxv_get(span, zxv_number(0));
   zx_value e = zxv_get(span, zxv_number(1));
   zx_value text = match_group(self, zxv_array());
-  return zxv_concat(
-      zxv_concat(zxv_string("<re.Match object; span=("), zxv_to_string(s)),
-      zxv_concat(zxv_string(", "),
-                 zxv_concat(zxv_to_string(e),
-                            zxv_concat(zxv_string("), match='"),
-                                       zxv_concat(text, zxv_string("'>"))))));
+  return zx_join("<re.Match object; span=(", zx_text(s), ", ", zx_text(e),
+                 "), match=", py_literal_repr(text), ">");
 }
 
 static Value match_expand(Value self, Value args);
@@ -242,37 +335,46 @@ typedef struct {
   size_t chars, start, end, first_byte, end_byte;
 } SearchBounds;
 
-static SearchBounds search_bounds(const char *str, size_t len, Value args, size_t n,
-                                  Value kw) {
-  size_t chars = utf8_to_cp_index(str, len);
+static SearchBounds search_bounds(int binary, const char *str, size_t len, Value args,
+                                  size_t n, Value kw) {
+  size_t chars = binary ? len : utf8_to_cp_index(str, len);
   double pos = zx_number(py_arg(args, n, 1, kw, "pos", zx(0)));
   double end = zx_number(py_arg(args, n, 2, kw, "endpos", zx(chars)));
   size_t start = pos < 0 ? 0 : pos > chars ? chars : (size_t)pos;
   size_t stop = end < 0 ? 0 : end > chars ? chars : (size_t)end;
+  if (binary) {
+    return (SearchBounds){chars, start, stop, start, stop};
+  }
   return (SearchBounds){chars, start, stop, cp_to_byte_index(str, len, start),
                         stop == chars ? len : cp_to_byte_index(str, len, stop)};
 }
 
 /* A zero-width match must advance by a complete character, including at the
  * last boundary, where the next search should terminate. */
-static size_t after_match(const char *str, size_t len, const ZxRegexMatch *st) {
+static size_t after_match(int binary, const char *str, size_t len,
+                          const ZxRegexMatch *st) {
   size_t end = (size_t)st->end[0];
   if (st->start[0] != st->end[0]) {
     return end;
   }
-  return end == len ? len + 1 : end + cp_to_byte_index(str + end, len - end, 1);
+  return binary || end == len ? end + 1
+                              : end + cp_to_byte_index(str + end, len - end, 1);
 }
 
 static zx_value build_match_object(const ZxRegex *prog, zx_value pattern_obj,
                                    zx_value str_obj, const char *utf8,
                                    const ZxRegexMatch *st, zx_value gindex,
                                    SearchBounds bounds) {
+  int binary = !zxv_is_string(str_obj);
   zx_value starts = zxv_array();
   zx_value ends = zxv_array();
   for (int i = 0; i <= prog->group_count; i++) {
-    int s_cp =
-        st->start[i] < 0 ? -1 : (int)utf8_to_cp_index(utf8, (size_t)st->start[i]);
-    int e_cp = st->end[i] < 0 ? -1 : (int)utf8_to_cp_index(utf8, (size_t)st->end[i]);
+    int s_cp = binary || st->start[i] < 0
+                   ? st->start[i]
+                   : (int)utf8_to_cp_index(utf8, (size_t)st->start[i]);
+    int e_cp = binary || st->end[i] < 0
+                   ? st->end[i]
+                   : (int)utf8_to_cp_index(utf8, (size_t)st->end[i]);
     zxv_set(starts, zxv_number((double)i), zxv_number((double)s_cp));
     zxv_set(ends, zxv_number((double)i), zxv_number((double)e_cp));
   }
@@ -280,7 +382,7 @@ static zx_value build_match_object(const ZxRegex *prog, zx_value pattern_obj,
                           zxv_number(bounds.start), "endpos", zxv_number(bounds.end),
                           "_starts", starts, "_ends", ends, "_ngroups",
                           zxv_number((double)prog->group_count), "_groupindex", gindex);
-  zx_set(m, "_wide", zx_bool(bounds.chars != (size_t)zxv_length(str_obj)));
+  zx_set(m, "_wide", zx_bool(!binary && bounds.chars != (size_t)zxv_length(str_obj)));
   zx_set(m, "$type", zx_get(pattern_obj, "_matchType"));
   zx_set(m, "lastindex", st->last ? zx(st->last) : zx_null());
   zx_set(m, "lastgroup",
@@ -310,11 +412,12 @@ static zx_value pattern_exec(zx_value self, zx_value args, int anchored,
   size_t n = py_split_args(args, &kw);
   zx_value str_val = py_require_arg(args, n, 0, kw, "string");
   size_t str_len = 0;
+  int binary = check_subject(self, str_val);
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
   ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
-  char *str = py_cstr(str_val, &str_len);
+  char *str = pattern_data(str_val, &str_len);
 
-  SearchBounds bounds = search_bounds(str, str_len, args, n, kw);
+  SearchBounds bounds = search_bounds(binary, str, str_len, args, n, kw);
   ZxRegexMatch st = {0};
   int found = zx_regex_search(prog, str, bounds.end_byte, bounds.first_byte, anchored,
                               fullmatch, &st);
@@ -342,35 +445,36 @@ static zx_value pat_findall(zx_value self, zx_value args) {
   size_t n = py_split_args(args, &kw);
   zx_value str_val = py_require_arg(args, n, 0, kw, "string");
   size_t str_len = 0;
+  int binary = check_subject(self, str_val);
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
   ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
-  char *str = py_cstr(str_val, &str_len);
+  char *str = pattern_data(str_val, &str_len);
 
   zx_value out = zxv_array();
-  SearchBounds bounds = search_bounds(str, str_len, args, n, kw);
+  SearchBounds bounds = search_bounds(binary, str, str_len, args, n, kw);
   str_len = bounds.end_byte;
   size_t pos = bounds.first_byte, count = 0;
   ZxRegexMatch st = {0};
   while (pos <= str_len && zx_regex_search(prog, str, str_len, pos, 0, 0, &st)) {
     if (prog->group_count == 0) {
       zxv_set(out, zxv_number((double)count++),
-              py_str_n(str + st.start[0], (size_t)(st.end[0] - st.start[0])));
+              piece(binary, str + st.start[0], (size_t)(st.end[0] - st.start[0])));
     } else if (prog->group_count == 1) {
-      zx_value v = (st.start[1] < 0)
-                       ? __zxv_empty_string()
-                       : py_str_n(str + st.start[1], (size_t)(st.end[1] - st.start[1]));
+      zx_value v = (st.start[1] < 0) ? piece(binary, "", 0)
+                                     : piece(binary, str + st.start[1],
+                                             (size_t)(st.end[1] - st.start[1]));
       zxv_set(out, zxv_number((double)count++), v);
     } else {
       zx_value tup = zxv_array();
       for (int g = 1; g <= prog->group_count; g++) {
-        zx_value v = (st.start[g] < 0) ? __zxv_empty_string()
-                                       : py_str_n(str + st.start[g],
-                                                  (size_t)(st.end[g] - st.start[g]));
+        zx_value v = (st.start[g] < 0) ? piece(binary, "", 0)
+                                       : piece(binary, str + st.start[g],
+                                               (size_t)(st.end[g] - st.start[g]));
         zxv_set(tup, zxv_number((double)(g - 1)), v);
       }
       zxv_set(out, zxv_number((double)count++), py_tuple_from_array(tup));
     }
-    pos = after_match(str, str_len, &st);
+    pos = after_match(binary, str, str_len, &st);
   }
   finish_search(prog, str, st.error);
   return out;
@@ -381,58 +485,99 @@ static zx_value pat_finditer(zx_value self, zx_value args) {
   size_t n = py_split_args(args, &kw);
   zx_value str_val = py_require_arg(args, n, 0, kw, "string");
   size_t str_len = 0;
+  int binary = check_subject(self, str_val);
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
   ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
-  char *str = py_cstr(str_val, &str_len);
+  char *str = pattern_data(str_val, &str_len);
 
   zx_value gindex = zxv_get(self, zxv_string("groupindex"));
   zx_value out = zxv_array();
-  SearchBounds bounds = search_bounds(str, str_len, args, n, kw);
+  SearchBounds bounds = search_bounds(binary, str, str_len, args, n, kw);
   str_len = bounds.end_byte;
   size_t pos = bounds.first_byte, count = 0;
   ZxRegexMatch st = {0};
   while (pos <= str_len && zx_regex_search(prog, str, str_len, pos, 0, 0, &st)) {
     zxv_set(out, zxv_number((double)count++),
             build_match_object(prog, self, str_val, str, &st, gindex, bounds));
-    pos = after_match(str, str_len, &st);
+    pos = after_match(binary, str, str_len, &st);
   }
   finish_search(prog, str, st.error);
   return out;
 }
 
-static zx_value expand_replacement(const char *repl, size_t rlen, const char *str,
-                                   const ZxRegexMatch *st, int ngroups) {
-  zx_value parts = zxv_array();
-  size_t idx = 0, seg = 0;
-  for (size_t i = 0; i < rlen; i++) {
-    if (repl[i] == '\\' && i + 1 < rlen) {
-      char next = repl[i + 1];
-      if (next >= '0' && next <= '9') {
-        if (i > seg) {
-          zxv_set(parts, zxv_number((double)idx++), py_str_n(repl + seg, i - seg));
-        }
-        int g = next - '0';
-        if (g <= ngroups && st->start[g] >= 0 && st->end[g] >= 0) {
-          zxv_set(parts, zxv_number((double)idx++),
-                  py_str_n(str + st->start[g], (size_t)(st->end[g] - st->start[g])));
-        }
-        i++;
-        seg = i + 1;
-      } else if (next == 'n' || next == 't' || next == 'r' || next == '\\') {
-        if (i > seg) {
-          zxv_set(parts, zxv_number((double)idx++), py_str_n(repl + seg, i - seg));
-        }
-        char ch = next == 'n' ? '\n' : next == 't' ? '\t' : next == 'r' ? '\r' : '\\';
-        zxv_set(parts, zxv_number((double)idx++), py_str_n(&ch, 1));
-        i++;
-        seg = i + 1;
+static int replacement_group(const char *name, size_t size, Value names, int groups) {
+  if (!size) {
+    py_throw("PatternError", "missing group name");
+  }
+  int group = 0;
+  for (size_t i = 0; i < size; i++) {
+    if (name[i] < '0' || name[i] > '9') {
+      Value key = py_str_n(name, size);
+      Value index = zx_get(names, key);
+      if (!zxv_is_number(index)) {
+        py_throw_val("IndexError", zx_join("unknown group name '", key, "'"));
       }
+      return (int)zx_number(index);
+    }
+    if (group <= groups) {
+      group = group * 10 + name[i] - '0';
     }
   }
-  if (rlen > seg) {
-    zxv_set(parts, zxv_number((double)idx++), py_str_n(repl + seg, rlen - seg));
+  if (group > groups) {
+    py_throw("PatternError", "invalid group reference");
   }
-  return py_join(zxv_string(""), parts);
+  return group;
+}
+
+static Value expand_replacement(const char *repl, size_t rlen, const char *str,
+                                const ZxRegexMatch *st, int ngroups, Value names,
+                                int binary) {
+  Value parts = zx_array();
+  size_t seg = 0;
+  for (size_t i = 0; i < rlen; i++) {
+    if (repl[i] != '\\' || i + 1 == rlen) {
+      continue;
+    }
+    char next = repl[i + 1];
+    size_t end = i + 2;
+    int group = -1;
+    char ch;
+    if (next == 'g' && end < rlen && repl[end] == '<') {
+      size_t start = ++end;
+      while (end < rlen && repl[end] != '>') {
+        end++;
+      }
+      if (end == rlen) {
+        py_throw("PatternError", "missing >, unterminated name");
+      }
+      group = replacement_group(repl + start, end - start, names, ngroups);
+      end++;
+    } else if (next >= '1' && next <= '9') {
+      if (end < rlen && repl[end] >= '0' && repl[end] <= '9') {
+        end++;
+      }
+      group = replacement_group(repl + i + 1, end - i - 1, names, ngroups);
+    } else if (next == 'n' || next == 't' || next == 'r' || next == '\\') {
+      ch = next == 'n' ? '\n' : next == 't' ? '\t' : next == 'r' ? '\r' : '\\';
+    } else {
+      continue;
+    }
+    if (i > seg) {
+      zxv_append(parts, piece(binary, repl + seg, i - seg));
+    }
+    if (group < 0) {
+      zxv_append(parts, piece(binary, &ch, 1));
+    } else if (st->start[group] >= 0 && st->end[group] >= 0) {
+      zxv_append(parts, piece(binary, str + st->start[group],
+                              (size_t)(st->end[group] - st->start[group])));
+    }
+    seg = end;
+    i = end - 1;
+  }
+  if (rlen > seg) {
+    zxv_append(parts, piece(binary, repl + seg, rlen - seg));
+  }
+  return join_parts(binary, parts);
 }
 
 static zx_value pat_sub_impl(zx_value self, zx_value args, int with_count) {
@@ -443,15 +588,16 @@ static zx_value pat_sub_impl(zx_value self, zx_value args, int with_count) {
   int max_count = (int)zxv_as_number(py_arg(args, n, 2, kw, "count", zxv_number(0)));
   int is_fn = zxv_equal(zxv_typeof(repl_val), zxv_string("function"));
   size_t str_len = 0, repl_len = 0;
+  int binary = check_subject(self, str_val);
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
   ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
-  char *str = py_cstr(str_val, &str_len);
-  char *repl = is_fn ? NULL : py_cstr(repl_val, &repl_len);
+  char *str = pattern_data(str_val, &str_len);
+  char *repl = is_fn ? NULL : pattern_data(repl_val, &repl_len);
 
   zx_value gindex = zxv_get(self, zxv_string("groupindex"));
   zx_value parts = zxv_array();
   size_t idx = 0, pos = 0, last_emit = 0;
-  size_t chars = is_fn ? utf8_to_cp_index(str, str_len) : 0;
+  size_t chars = binary ? str_len : is_fn ? utf8_to_cp_index(str, str_len) : 0;
   SearchBounds bounds = {chars, 0, chars, 0, str_len};
   int subs = 0;
   ZxRegexMatch st = {0};
@@ -459,26 +605,33 @@ static zx_value pat_sub_impl(zx_value self, zx_value args, int with_count) {
          zx_regex_search(prog, str, str_len, pos, 0, 0, &st)) {
     if ((size_t)st.start[0] > last_emit) {
       zxv_set(parts, zxv_number((double)idx++),
-              py_str_n(str + last_emit, (size_t)st.start[0] - last_emit));
+              piece(binary, str + last_emit, (size_t)st.start[0] - last_emit));
     }
+    Value replacement;
     if (is_fn) {
-      zx_value m = build_match_object(prog, self, str_val, str, &st, gindex, bounds);
-      zxv_set(parts, zxv_number((double)idx++), zxv_to_string(zxv_call1(repl_val, m)));
+      Value match = build_match_object(prog, self, str_val, str, &st, gindex, bounds);
+      replacement = zxv_call1(repl_val, match);
+    } else if (binary == zxv_is_string(repl_val)) {
+      /* A mismatched literal raises only if it participates in the join. */
+      replacement = repl_val;
     } else {
-      zxv_set(parts, zxv_number((double)idx++),
-              expand_replacement(repl, repl_len, str, &st, prog->group_count));
+      replacement = expand_replacement(repl, repl_len, str, &st, prog->group_count,
+                                       gindex, binary);
+    }
+    if (!py_absent(replacement)) {
+      zx_set(parts, idx++, replacement);
     }
     subs++;
     last_emit = (size_t)st.end[0];
-    pos = after_match(str, str_len, &st);
+    pos = after_match(binary, str, str_len, &st);
   }
   if (last_emit < str_len) {
     zxv_set(parts, zxv_number((double)idx++),
-            py_str_n(str + last_emit, str_len - last_emit));
+            piece(binary, str + last_emit, str_len - last_emit));
   }
-  zx_value out = py_join(zxv_string(""), parts);
   free(repl);
   finish_search(prog, str, st.error);
+  zx_value out = join_parts(binary, parts);
   return with_count ? py_tuple_from_array(zxv_list(out, zxv_number((double)subs)))
                     : out;
 }
@@ -497,9 +650,10 @@ static zx_value pat_split(zx_value self, zx_value args) {
   zx_value str_val = py_require_arg(args, n, 0, kw, "string");
   int maxsplit = (int)zxv_as_number(py_arg(args, n, 1, kw, "maxsplit", zxv_number(0)));
   size_t str_len = 0;
+  int binary = check_subject(self, str_val);
   int flags = (int)zxv_as_number(zxv_get(self, zxv_string("flags")));
   ZxRegex *prog = compile_pattern(zxv_get(self, zxv_string("pattern")), flags);
-  char *str = py_cstr(str_val, &str_len);
+  char *str = pattern_data(str_val, &str_len);
 
   zx_value out = zxv_array();
   size_t idx = 0, pos = 0, last = 0;
@@ -508,35 +662,47 @@ static zx_value pat_split(zx_value self, zx_value args) {
   while (pos <= str_len && (maxsplit <= 0 || splits < maxsplit) &&
          zx_regex_search(prog, str, str_len, pos, 0, 0, &st)) {
     zxv_set(out, zxv_number((double)idx++),
-            py_str_n(str + last, (size_t)st.start[0] - last));
+            piece(binary, str + last, (size_t)st.start[0] - last));
     for (int g = 1; g <= prog->group_count; g++) {
       zx_value gv = (st.start[g] < 0) ? zxv_null()
-                                      : py_str_n(str + st.start[g],
-                                                 (size_t)(st.end[g] - st.start[g]));
+                                      : piece(binary, str + st.start[g],
+                                              (size_t)(st.end[g] - st.start[g]));
       zxv_set(out, zxv_number((double)idx++), gv);
     }
     splits++;
     last = (size_t)st.end[0];
-    pos = after_match(str, str_len, &st);
+    pos = after_match(binary, str, str_len, &st);
   }
-  zxv_set(out, zxv_number((double)idx++), py_str_n(str + last, str_len - last));
+  zxv_set(out, zxv_number((double)idx++), piece(binary, str + last, str_len - last));
   finish_search(prog, str, st.error);
   return out;
 }
 
 static Value match_expand(Value self, Value args) {
   size_t n, len;
-  char *format = py_cstr(zx_get(args, 0), &n);
-  char *str = py_cstr(zx_get(self, "string"), &len);
+  int binary = !zxv_is_string(zx_get(self, "string"));
+  char *format = pattern_data(zx_get(args, 0), &n);
+  char *str = pattern_data(zx_get(self, "string"), &len);
   ZxRegexMatch state;
   int groups = (int)zx_number(zx_get(self, "_ngroups"));
   for (int i = 0; i <= groups; i++) {
     int start = (int)zx_number(zx_get(zx_get(self, "_starts"), i));
     int end = (int)zx_number(zx_get(zx_get(self, "_ends"), i));
-    state.start[i] = start < 0 ? -1 : (int)cp_to_byte_index(str, len, (size_t)start);
-    state.end[i] = end < 0 ? -1 : (int)cp_to_byte_index(str, len, (size_t)end);
+    if (binary) {
+      if (start >= 0 && (size_t)start > len) {
+        start = (int)len;
+      }
+      if (end >= 0 && (size_t)end > len) {
+        end = (int)len;
+      }
+    }
+    state.start[i] =
+        binary || start < 0 ? start : (int)cp_to_byte_index(str, len, (size_t)start);
+    state.end[i] =
+        binary || end < 0 ? end : (int)cp_to_byte_index(str, len, (size_t)end);
   }
-  Value result = expand_replacement(format, n, str, &state, groups);
+  Value result = expand_replacement(format, n, str, &state, groups,
+                                    zx_get(self, "_groupindex"), binary);
   free(format);
   free(str);
   return result;
@@ -573,7 +739,7 @@ static Value pat_scanner(Value self, Value args) {
   size_t n = py_split_args(args, &kw);
   Value str = py_require_arg(args, n, 0, kw, "string");
   Value pos = py_arg(args, n, 1, kw, "pos", zx(0));
-  Value end = py_arg(args, n, 2, kw, "endpos", zx(zx_length(str)));
+  Value end = py_arg(args, n, 2, kw, "endpos", zx(zx_length(py_contiguous_bytes(str))));
   Value scanner = zx_props("pattern", self, "string", str, "pos", pos, "cursor", pos,
                            "endpos", end);
   zx_set(scanner, "match", zxv_bind(scanner_next, zx_list(scanner, 1)));
@@ -766,9 +932,15 @@ static zx_value re_compile_fn(zx_value ctx, zx_value args) {
     if (!(flags & RE_ASCII)) {
       flags |= 32;
     }
+  } else if (!py_is_bytes(pat_val)) {
+    py_throw("TypeError", "first argument must be string or compiled pattern");
+  } else if (flags & 32) {
+    py_throw("ValueError", "cannot use UNICODE flag with a bytes pattern");
+  } else if ((flags & RE_ASCII) && (flags & 4)) {
+    py_throw("ValueError", "ASCII and LOCALE flags are incompatible");
   }
   Value cache = zx_get(ctx, "cache");
-  Value key = zx_join(zx_text(flags), ":", pat_val);
+  Value key = pattern_key(pat_val, flags);
   Value cached = zx_get(cache, key);
   if (!py_absent(cached)) {
     return cached;
@@ -859,17 +1031,17 @@ static zx_value re_escape(zx_value ctx, zx_value args) {
   size_t n = py_split_args(args, &kw);
   zx_value pat_val = py_require_arg(args, n, 0, kw, "pattern");
   size_t len = 0;
-  char *s = py_cstr(pat_val, &len);
+  char *s = pattern_data(pat_val, &len);
   char *out = (char *)malloc(len * 2 + 1);
   size_t pos = 0;
   const char *special = "()[]{}?*+-|^$\\.&~# \t\n\r\v\f";
   for (size_t i = 0; i < len; i++) {
-    if (strchr(special, s[i])) {
+    if (s[i] && strchr(special, s[i])) {
       out[pos++] = '\\';
     }
     out[pos++] = s[i];
   }
-  zx_value res = py_str_n(out, pos);
+  zx_value res = piece(!zxv_is_string(pat_val), out, pos);
   free(s);
   free(out);
   return res;
